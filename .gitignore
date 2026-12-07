@@ -1,0 +1,15 @@
+# Build output
+cachelab
+*.o
+*.out
+
+# Test and analysis output
+*.log
+__pycache__/
+.pytest_cache/
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
