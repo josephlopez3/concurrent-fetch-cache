@@ -22,6 +22,8 @@ One mutex protects the cache index, eviction-policy list, allocator state, stati
 
 Each missing key receives an in-flight record with its own condition variable. The first requester becomes the fetcher. Later requesters for the same key wait on that record and then observe the fetcher's success or failure. A separate condition variable limits the number of backing fetches that may execute concurrently.
 
+Handlers are admitted in trace order before beginning their cache operation. This prevents an unlucky mutex schedule from starving an earlier request behind a burst of later hits. Admission remains brief: once a miss starts its backing fetch, it releases the mutex, advances the admission turn, and allows later hits or unrelated misses to proceed concurrently.
+
 The implementation uses condition-variable predicates in loops because wake-ups do not by themselves guarantee that the awaited state is true. Shutdown broadcasts to both throttle waiters and per-key waiters so no client remains blocked.
 
 ```mermaid
@@ -45,6 +47,7 @@ flowchart LR
 - **Per-key coalescing:** An in-flight record prevents duplicate work for the same key while still permitting different keys to be fetched concurrently.
 - **Reference-counted in-flight records:** Waiters hold references so a completed record is not destroyed while another thread can still inspect its outcome.
 - **Bounded fetch concurrency:** The throttle protects the backing service from unbounded parallelism, at the cost of making excess miss handlers wait.
+- **Ordered admission:** Requests begin in trace order for deterministic semantics, but slow backing work remains concurrent because the cache lock is released before I/O.
 
 ## Build and run
 

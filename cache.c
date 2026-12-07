@@ -121,12 +121,24 @@ typedef struct in_flight {
 struct cache_sync {
     pthread_mutex_t lock;
     pthread_cond_t throttle;
+    pthread_cond_t request_turn;
     in_flight_t *pending;
     size_t active_fetches;
+    size_t next_request;
     int shutdown;
 };
 
 /* All record helpers require sync->lock. */
+static int admit_request(cache_sync_t *sync, size_t sequence) {
+    while (!sync->shutdown && sequence != sync->next_request)
+        pthread_cond_wait(&sync->request_turn, &sync->lock);
+    if (sync->shutdown)
+        return -1;
+    sync->next_request++;
+    pthread_cond_broadcast(&sync->request_turn);
+    return 0;
+}
+
 static in_flight_t *find_flight(cache_sync_t *sync, const char *key) {
     for (in_flight_t *r = sync->pending; r; r = r->next)
         if (strcmp(r->key, key) == 0)
@@ -179,6 +191,8 @@ int cache_init(cache_t *cache, size_t pool_size, size_t max_fetches,
         goto fail_sync;
     if (pthread_cond_init(&sync->throttle, NULL) != 0)
         goto fail_mutex;
+    if (pthread_cond_init(&sync->request_turn, NULL) != 0)
+        goto fail_throttle;
     cache->bucket_count = BUCKET_COUNT;
     cache->allocation_policy = alloc_pol;
     cache->eviction_policy = evict_pol;
@@ -186,6 +200,8 @@ int cache_init(cache_t *cache, size_t pool_size, size_t max_fetches,
     cache->sync = sync;
     return 0;
 
+fail_throttle:
+    pthread_cond_destroy(&sync->throttle);
 fail_mutex:
     pthread_mutex_destroy(&sync->lock);
 fail_sync:
@@ -201,9 +217,14 @@ fail_pool:
 void cache_shutdown(cache_t *cache, event_context_t *ev) {
     cache_sync_t *sync = cache->sync;
     pthread_mutex_lock(&sync->lock);
+    if (ev->client_id >= 0 && admit_request(sync, ev->req_seq) != 0) {
+        pthread_mutex_unlock(&sync->lock);
+        return;
+    }
     sync->shutdown = 1;
     output_event(ev, "SHUTDOWN req=%zu client=%d", ev->req_seq, ev->client_id);
     pthread_cond_broadcast(&sync->throttle);
+    pthread_cond_broadcast(&sync->request_turn);
     for (in_flight_t *r = sync->pending; r; r = r->next)
         pthread_cond_broadcast(&r->done);
     pthread_mutex_unlock(&sync->lock);
@@ -220,6 +241,7 @@ void cache_destroy(cache_t *cache) {
             free(r);
             r = next;
         }
+        pthread_cond_destroy(&sync->request_turn);
         pthread_cond_destroy(&sync->throttle);
         pthread_mutex_destroy(&sync->lock);
         free(sync);
@@ -233,7 +255,7 @@ void cache_destroy(cache_t *cache) {
 void handle_get(cache_t *cache, request_t *req, event_context_t *ev) {
     cache_sync_t *sync = cache->sync;
     pthread_mutex_lock(&sync->lock);
-    if (sync->shutdown) {
+    if (admit_request(sync, req->sequence) != 0) {
         key_event(ev, req, "ABORT");
         goto out;
     }
@@ -332,6 +354,10 @@ out:
 void handle_put(cache_t *cache, request_t *req, event_context_t *ev) {
     cache_sync_t *sync = cache->sync;
     pthread_mutex_lock(&sync->lock);
+    if (admit_request(sync, req->sequence) != 0) {
+        key_event(ev, req, "ABORT");
+        goto out;
+    }
     for (;;) {
         if (sync->shutdown) {
             key_event(ev, req, "ABORT");
